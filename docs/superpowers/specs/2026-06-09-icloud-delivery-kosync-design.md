@@ -8,7 +8,7 @@ Locked decisions feeding this design:
 - **Reachability:** kosync exposed over **public HTTPS** (behind a reverse proxy with TLS).
 - **Scope:** Apple devices (iPhone/iPad via Readest) get full position sync. **Kindle is delivery-only** (stock/non-jailbroken — no position API), via Send-to-Kindle.
 - **Apple file delivery:** **iCloud via `rclone`** (`iclouddrive` backend) from the Linux host.
-- **Host:** always-on **Linux NAS** (no always-on Mac).
+- **Host:** the whole Dogear service (kosync + orchestrator + `rclone` + SQLite) runs on the **always-on EC2 instance** — the natural home for the public-HTTPS kosync. The **Calibre library lives on the personal MacBook** (not always-on) and is reached during send/convert passes.
 
 > **Promise scope:** "Resume at the same place anywhere" holds for **iPhone ↔ iPad only**. The Kindle is non-jailbroken, exposes no progress API, so Dogear can deliver books to it but cannot own/track your place there — you keep your place on the Kindle manually.
 
@@ -16,18 +16,42 @@ Locked decisions feeding this design:
 
 ---
 
+## 0. Prerequisite devices & their roles
+
+| Device | Role in Dogear | Requirements / notes |
+|---|---|---|
+| **iPhone** | Reading device (Readest); pushes/pulls position via kosync; receives files from the shared iCloud folder | Readest installed, configured with the kosync URL + "file content"/binary matching; signed into the same Apple ID as the iPad |
+| **iPad** | Same as iPhone | Same Apple ID as iPhone so the iCloud folder fans out to both |
+| **Kindle** | **Delivery-only** target (no position sync — stock/non-jailbroken) | A registered Send-to-Kindle email address |
+| **Always-on EC2 instance** | **Recommended host for the public-facing kosync server** (public IP + domain + auto-TLS via Caddy). Can also run the orchestrator, `rclone iclouddrive` push/delete, scheduler, and SQLite state. | Internet-reachable; the natural home for the only component that must be public |
+| **Linux box (home, always-on)** | Optional. Alternative kosync host, or a place to run the orchestrator near the library. | If used as the *public* host instead of EC2, it needs port-forwarding + TLS — EC2 avoids that |
+| **MacBook — personal** | Likely **Calibre library host** (source files + `calibredb`/`ebook-convert`); also the native-iCloud fallback if `rclone` proves flaky. Signed into your personal Apple ID. | Not always-on — only needs to be reachable during a send/convert pass |
+| **MacBook — work** | **Out of scope.** No personal Apple ID, reading data, or Calibre library on a work machine. | — |
+
+**Resolved allocation:**
+
+- ✅ **Host:** whole Dogear service on the **EC2 instance** (public kosync + orchestrator + `rclone` + SQLite).
+- ✅ **Calibre library:** on the **personal MacBook**.
+- ✅ **`rclone` iCloud credentials:** live on **EC2**, where the orchestrator runs.
+
+**Remaining open question (one new wrinkle from this layout):**
+
+1. **How does the canonical EPUB get from the not-always-on MacBook to the always-on EC2?** Since Calibre lives on an intermittent MacBook but delivery runs from EC2, we need a handoff: e.g. EC2 pulls over SSH/Tailscale when the MacBook is online, the MacBook pushes on a `send` trigger, or a small sync folder. To be settled in the plan. The home **Linux box** could also act as an always-on relay/library cache here if useful.
+
 ## 1. Architecture overview
 
-Everything runs on the always-on **Linux NAS**. One service (Dogear) owns position and orchestrates file lifecycle; Calibre stays the file library; readers stay dumb clients.
+The whole Dogear service runs on the always-on **EC2 instance**. One service owns position and orchestrates file lifecycle; Calibre stays the file library on the personal MacBook; readers stay dumb clients.
 
 ```
                 ┌──────────────────────────┐
                 │          Calibre          │  source of truth for FILES
-                │      (your desktop)       │  via calibredb + ebook-convert
+                │  (personal MacBook,       │  via calibredb + ebook-convert
+                │   not always-on)          │
                 └─────────────┬─────────────┘
-                              │ export / convert (one canonical EPUB per title)
+                              │ export / convert → ship canonical EPUB to EC2
+                              │   (when the MacBook is reachable)
                 ┌─────────────▼─────────────┐
-                │     DOGEAR  (Linux NAS)    │  source of truth for POSITION
+                │     DOGEAR  (EC2, always-on)│  source of truth for POSITION
                 │  kosync (public HTTPS/Caddy)│◄──── progress push/pull (Apple only)
                 │  orchestrator + scheduler   │
                 │  rclone iclouddrive  ──────►│──── push/delete EPUBs to iCloud folder
